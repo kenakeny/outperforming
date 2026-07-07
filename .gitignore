@@ -1,0 +1,100 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+.nox/
+.venv/
+venv/
+env/
+*.egg-info/
+build/
+dist/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Node / Vite
+node_modules/
+web/dist/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editors and local tooling
+.idea/
+.vscode/
+.claude/
+.agents/
+.codex/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+tempCodeRunnerFile.py
+
+# Downloaded datasets and caches
+data/raw/*
+data/interim/*
+data/processed/*
+data/external/*
+notebooks/etf_data/
+notebooks/eda_v3/
+notebooks/figures/
+notebooks/*classifier*.json
+notebooks/valid_us_saudi_etfs.csv
+!data/raw/.gitkeep
+!data/interim/.gitkeep
+!data/processed/.gitkeep
+!data/external/.gitkeep
+
+# Generated experiment outputs
+experiments/features/
+experiments/results/
+experiments/production/
+reports/**/*.parquet
+reports/**/*.csv
+reports/**/*.png
+reports/**/*.svg
+reports/**/*.pdf
+reports/**/run*.log
+
+# Trained artifacts are generated locally. The six compact demo artifacts used
+# by the API are force-added to the repository during release preparation.
+models/
+
+# Local archives and bulk exports
+archive/*
+!archive/scripts/
+!archive/scripts/**
+archive/scripts/__pycache__/
+archive/scripts/**/*.py[cod]
+*.rar
+*.zip
+*.7z
+*.tar
+*.tar.gz
+
+# Root-level generated analysis files
+blend_results.json
+feature_importance.csv
+TECHNICAL_INVENTORY_AUDIT.md
+
+# Temporary repository-repair workspace
+.git-repair-checkout/
+.git-corrupt-backup/
+.history-recovery/

@@ -1,0 +1,3 @@
+# Exclude Jupyter notebooks and lockfiles from GitHub language statistics
+*.ipynb linguist-vendored
+web/package-lock.json linguist-vendored
