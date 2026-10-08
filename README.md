@@ -110,7 +110,7 @@ python -m scripts.data.fetch_etf_news --dry-run
 python -m scripts.data.fetch_etf_news_finnhub --dry-run
 ```
 
-Never commit `.env`; it is ignored by Git.
+Never commit `.env`; it is ignored by Git. See [docs/MULTIMODAL_ROADMAP.md](docs/MULTIMODAL_ROADMAP.md) for the planned news-sentiment (FinBERT) and RL portfolio-allocation (FinRL) research phases.
 
 ## Evaluation methodology
 
