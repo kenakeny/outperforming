@@ -326,14 +326,29 @@ def build_labels(close, cat, horizon, min_group):
 # --------------------------------------------------------------------------- #
 
 def stage_extract(cfg, force=False):
-    """Download the raw OHLCV panel. Delegates to build_dataset.py, which already
-    owns the yfinance/financedatabase universe logic."""
-    import build_dataset
-    md, uni = build_dataset.download_universe(cfg["data"]["period"], cfg["data"]["interval"])
+    """Download the raw OHLCV panel via the configured market data provider."""
+    from providers.market import get_market_provider
+
+    data_cfg = cfg.get("data", {})
+    provider_name = data_cfg.get("provider", "yfinance")
+    provider_kwargs = data_cfg.get("provider_kwargs", {})
+    provider = get_market_provider(provider_name, **provider_kwargs)
+
+    exchanges = cfg.get("exchanges", ["PCX", "NMS", "NGM", "NYQ", "ASE"])
+    md, uni = provider.fetch_panel(
+        exchanges=exchanges,
+        period=data_cfg.get("period", "10y"),
+        interval=data_cfg.get("interval", "1d"),
+        auto_adjust=data_cfg.get("auto_adjust", True),
+    )
     RAW.mkdir(parents=True, exist_ok=True)
     md.to_parquet(RAW / "market_data.parquet")
     uni.to_parquet(RAW / "metadata.parquet")
-    return {"rows": len(md), "tickers": md["Close"].shape[1]}
+    return {
+        "provider": provider.name,
+        "rows": len(md),
+        "tickers": md["Close"].shape[1],
+    }
 
 
 def _load_panel(cfg):

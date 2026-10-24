@@ -8,6 +8,7 @@ exclude_delisted: true                  # drop dead funds whose prices stop >30d
                                         # off = keep delisted funds (less survivorship bias, but messier data)
 
 data:
+  provider: "yfinance"
   period: "10y"
   interval: "1d"
   auto_adjust: true
