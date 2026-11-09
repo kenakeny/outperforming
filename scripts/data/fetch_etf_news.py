@@ -20,46 +20,33 @@ Usage:
     python -m scripts.data.fetch_etf_news --tickers SPY,QQQ,IWM
     python -m scripts.data.fetch_etf_news --rpm 100
     python -m scripts.data.fetch_etf_news --dry-run
-
-Note on coverage: Polygon's news history is much shorter than 2016 (typically
-only the last few years, and thinner on a free plan). Requesting the full
-range is harmless -- you just get back whatever exists.
 """
 import argparse
 import json
-import os
 import pathlib
 import sys
-import time
 
 import pandas as pd
-import requests
 
-NEWS_URL = "https://api.polygon.io/v2/reference/news"
+from providers.news import (
+    PolygonNewsProvider,
+    RateLimiter,
+    load_done_tickers as load_done,
+    load_env_key,
+)
+
 MAX_END_DATE = "2026-07-01"          # hard cap on the query end date
-PAGE_LIMIT = 1000                    # articles per page (Polygon max)
 
 
 def resolve_root():
-    root = pathlib.Path(__file__).resolve().parents[2]
-    return root
+    return pathlib.Path(__file__).resolve().parents[2]
 
 
 def load_api_key(root):
-    key = os.environ.get("POLYGON_API_KEY")
-    if key:
-        return key.strip()
-    env_file = root / ".env"
-    if env_file.exists():
-        for line in env_file.read_text().splitlines():
-            line = line.strip()
-            if line.startswith("POLYGON_API_KEY") and "=" in line:
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
-    sys.exit(
-        "POLYGON_API_KEY not found. Set it in your environment or a .env file:\n"
-        "  PowerShell:  $env:POLYGON_API_KEY = 'your_key'\n"
-        "  .env line:   POLYGON_API_KEY=your_key"
-    )
+    try:
+        return load_env_key("POLYGON_API_KEY", root)
+    except RuntimeError as exc:
+        sys.exit(str(exc))
 
 
 def etf_date_ranges(root):
@@ -71,69 +58,12 @@ def etf_date_ranges(root):
         s = prices[t]
         start, end = s.first_valid_index(), s.last_valid_index()
         if start is None or end is None:
-            continue                      # no data at all -> nothing to query
+            continue
         end = min(end, cap)
         if end < start:
             continue
         rows[t] = (start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
     return rows
-
-
-class RateLimiter:
-    """Guarantee a minimum spacing between requests (60 / rpm seconds)."""
-
-    def __init__(self, rpm):
-        self.min_interval = 60.0 / rpm if rpm > 0 else 0.0
-        self._last = 0.0
-
-    def wait(self):
-        gap = time.monotonic() - self._last
-        if gap < self.min_interval:
-            time.sleep(self.min_interval - gap)
-        self._last = time.monotonic()
-
-
-def fetch_ticker(ticker, start, end, api_key, limiter, session):
-    """Return the full list of article dicts for one ticker (all pages)."""
-    articles = []
-    params = {
-        "ticker": ticker,
-        "published_utc.gte": start,
-        "published_utc.lte": end,
-        "order": "asc",
-        "sort": "published_utc",
-        "limit": PAGE_LIMIT,
-        "apiKey": api_key,
-    }
-    url = NEWS_URL
-    while True:
-        limiter.wait()
-        for attempt in range(6):
-            resp = session.get(url, params=params, timeout=30)
-            if resp.status_code == 429:            # rate limited -> back off
-                wait = min(60, 2 ** attempt * 5)
-                print(f"    429 rate-limited, sleeping {wait}s", flush=True)
-                time.sleep(wait)
-                continue
-            resp.raise_for_status()
-            break
-        else:
-            raise RuntimeError(f"{ticker}: gave up after repeated 429s")
-
-        payload = resp.json()
-        articles.extend(payload.get("results", []))
-        next_url = payload.get("next_url")
-        if not next_url:
-            break
-        # next_url carries the cursor but not the apiKey; params must be reset.
-        url, params = next_url, {"apiKey": api_key}
-    return articles
-
-
-def load_done(status_path):
-    if not status_path.exists():
-        return set()
-    return set(pd.read_csv(status_path)["ticker"].astype(str))
 
 
 def main():
@@ -171,9 +101,9 @@ def main():
         return
 
     api_key = load_api_key(root)
-    limiter = RateLimiter(args.rpm)
-    session = requests.Session()
+    provider = PolygonNewsProvider(api_key=api_key, rpm=args.rpm)
 
+    news_path.parent.mkdir(parents=True, exist_ok=True)
     news_f = news_path.open("a", encoding="utf-8")
     new_status = not status_path.exists()
     status_f = status_path.open("a", encoding="utf-8")
@@ -184,16 +114,15 @@ def main():
         for i, t in enumerate(todo, 1):
             start, end = ranges[t]
             try:
-                articles = fetch_ticker(t, start, end, api_key, limiter, session)
-            except Exception as e:                 # log and keep going
+                articles = provider.fetch_ticker(t, start, end)
+            except Exception as e:
                 print(f"[{i}/{len(todo)}] {t}: ERROR {e}", flush=True)
                 status_f.write(f"{t},{start},{end},0,error\n")
                 status_f.flush()
                 continue
 
-            for a in articles:                     # commit only after full fetch
-                a["query_ticker"] = t
-                news_f.write(json.dumps(a, ensure_ascii=False) + "\n")
+            for art in articles:
+                news_f.write(json.dumps(art.to_record(), ensure_ascii=False) + "\n")
             news_f.flush()
             status_f.write(f"{t},{start},{end},{len(articles)},ok\n")
             status_f.flush()
