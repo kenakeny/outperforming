@@ -15,6 +15,12 @@ from providers.news import (
     RateLimiter,
     get_news_provider,
 )
+from providers.news_preprocess import (
+    PreprocessStats,
+    align_to_trading_day,
+    load_news_jsonl,
+    preprocess_news,
+)
 
 __all__ = [
     "MarketDataProvider",
@@ -28,4 +34,8 @@ __all__ = [
     "FinnhubNewsProvider",
     "RateLimiter",
     "get_news_provider",
+    "PreprocessStats",
+    "align_to_trading_day",
+    "load_news_jsonl",
+    "preprocess_news",
 ]
