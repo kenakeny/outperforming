@@ -53,6 +53,9 @@ paths:
   raw: data/raw
   processed: data/processed
 
-# later: news/social sentiment features
+# optional FinBERT news sentiment stage (gated off by default to preserve 44-feature baseline)
 sentiment:
   enabled: false
+  model: "ProsusAI/finbert"
+  alignment: "next_trading_day"   # strict no-lookahead; alternative: "market_open"
+  market_tz: "America/New_York"

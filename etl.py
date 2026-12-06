@@ -37,12 +37,13 @@ RAW = ROOT / "data" / "raw"
 PROC = ROOT / "data" / "processed"
 MANIFEST = PROC / "etl_manifest.json"
 
-STAGE_ORDER = ["extract", "features", "sr", "labels", "assemble"]
+STAGE_ORDER = ["extract", "features", "sr", "sentiment", "labels", "assemble"]
 
 STAGE_OUTPUTS = {
     "extract": RAW / "market_data.parquet",
     "features": PROC / "features_v3.parquet",
     "sr": PROC / "sr_features.parquet",
+    "sentiment": PROC / "news_features.parquet",
     "labels": PROC / "labels.parquet",
     "assemble": PROC / "dataset_v3.parquet",
 }
@@ -373,6 +374,34 @@ def stage_sr(cfg, force=False):
     return {"rows": len(long), "cols": len(long.columns)}
 
 
+def stage_sentiment(cfg, force=False):
+    """Optional FinBERT sentiment stage; skipped when sentiment.enabled is false."""
+    sent_cfg = cfg.get("sentiment", {})
+    if not sent_cfg.get("enabled", False):
+        return {"skipped": True, "reason": "sentiment.enabled is false"}
+
+    from scripts.data.score_sentiment import (
+        FinBERTScorer,
+        build_news_feature_panel,
+        load_all_news_sources,
+    )
+
+    close, _, _, _, _ = _load_panel(cfg)
+    raw_news = load_all_news_sources(ROOT)
+    scorer = FinBERTScorer(model_name=sent_cfg.get("model", "ProsusAI/finbert"))
+    feats, info = build_news_feature_panel(
+        raw_news,
+        close.index,
+        scorer=scorer,
+        cache_path=PROC / "news_scores_raw.parquet",
+        alignment=sent_cfg.get("alignment", "next_trading_day"),
+        market_tz=sent_cfg.get("market_tz", "America/New_York"),
+    )
+    PROC.mkdir(parents=True, exist_ok=True)
+    feats.to_parquet(PROC / "news_features.parquet")
+    return {"rows": info["rows"], "tickers": info["tickers"], "cols": len(feats.columns)}
+
+
 def stage_labels(cfg, force=False):
     close, _, _, _, cat = _load_panel(cfg)
     long = build_labels(close, cat, cfg["labels"]["horizon"], cfg["labels"]["min_group"])
@@ -382,16 +411,25 @@ def stage_labels(cfg, force=False):
 
 def stage_assemble(cfg, force=False):
     feats = pd.read_parquet(PROC / "features_v3.parquet")
+    sent_cfg = cfg.get("sentiment", {})
+    sent_path = PROC / "news_features.parquet"
+    if sent_cfg.get("enabled", False) and sent_path.exists():
+        sent = pd.read_parquet(sent_path)
+        feats = feats.join(sent, how="left")
+        for col in ("news_n_1d", "news_n_5d", "news_n_20d"):
+            if col in feats.columns:
+                feats[col] = feats[col].fillna(0.0).astype(np.float32)
+
     labels = pd.read_parquet(PROC / "labels.parquet")
     d = feats.join(labels, how="inner").dropna(subset=["target"])
     d["target"] = d["target"].astype(np.int8)
     d.to_parquet(PROC / "dataset_v3.parquet")
-    return {"rows": len(d), "features": len(FEATURE_COLS),
+    return {"rows": len(d), "features": len(feats.columns),
             "class_balance": d["target"].value_counts(normalize=True).round(4).to_dict()}
 
 
 STAGES = {"extract": stage_extract, "features": stage_features, "sr": stage_sr,
-          "labels": stage_labels, "assemble": stage_assemble}
+          "sentiment": stage_sentiment, "labels": stage_labels, "assemble": stage_assemble}
 
 
 # --------------------------------------------------------------------------- #

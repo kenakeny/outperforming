@@ -1,158 +1,288 @@
 """
-Run FinBERT sentiment over fetched ETF news, aggregated
-into a per-(date, ticker) feature panel.
+Run FinBERT sentiment over fetched ETF news, aggregated into a strictly
+trailing per-(date, ticker) feature panel.
 
 Pipeline:
-  1. Read both news dumps (Polygon + Finnhub). Each article is deduped by id so
-     FinBERT scores every unique article once (~65k), not once per tagged ETF
-     (~349k rows).
-  2. Score title+description / headline+summary with ProsusAI/finbert on GPU.
-     Per-article signed score = P(positive) - P(negative)  in [-1, 1].
-  3. Assign each article to the *next* trading day on/after (published + 1 day)
-     -- so a feature on trading day T never sees news from T itself or later
-     (no lookahead; consistent with the repo's leak-audit discipline).
-  4. Aggregate per (trading_day, ticker) and add trailing-5d rollups.
+  1. Load Polygon + Finnhub JSONL dumps and run `providers.news_preprocess`
+     (America/New_York market-hours alignment, out-of-range drop, multi-level
+     deduplication).
+  2. Score unique cleaned article texts once with `ProsusAI/finbert` (cached to
+     `data/processed/news_scores_raw.parquet` so re-runs skip GPU inference).
+     Signed score = P(positive) - P(negative) in [-1, 1].
+  3. Aggregate per `(date, ticker)` and compute strictly trailing rolling
+     windows (1d, 5d, 20d) plus cross-sectional 5d sentiment rank.
 
-Output: data/processed/news_features.parquet indexed by (date, ticker) with
-  news_sent_1d, news_n_1d, news_sent_5d, news_n_5d
-Raw per-article scores are cached to data/processed/news_scores_raw.parquet so
-re-runs skip the (expensive) FinBERT pass.
+Output: `data/processed/news_features.parquet` indexed by `(date, ticker)`.
 """
-import json
+from __future__ import annotations
+
 import pathlib
-import sys
 import time
+from typing import Callable, Iterable, Sequence
 
 import numpy as np
 import pandas as pd
-import torch
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+from providers.news_preprocess import (
+    MARKET_TZ,
+    load_news_jsonl,
+    preprocess_news,
+)
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = "ProsusAI/finbert"
 BATCH = 64
 MAXLEN = 256
 
-# source -> (path, id_key, (text_fields...), date_key)
-SOURCES = {
-    "polygon": ("data/raw/etf_news.jsonl", "id", ("title", "description"), "published_utc"),
-    "finnhub": ("data/raw/etf_news_finnhub.jsonl", "id", ("headline", "summary"), "datetime"),
+SENTIMENT_COLS = [
+    "news_sent_1d",
+    "news_n_1d",
+    "news_sent_5d",
+    "news_n_5d",
+    "news_sent_20d",
+    "news_n_20d",
+    "cs_rank_news_sent_5d",
+]
+
+DEFAULT_SOURCES = {
+    "polygon": "data/raw/etf_news.jsonl",
+    "finnhub": "data/raw/etf_news_finnhub.jsonl",
 }
 
 
-def parse_date(source, v):
-    if v is None:
-        return pd.NaT
-    if source == "finnhub":
-        return pd.to_datetime(int(v), unit="s").normalize()
-    return pd.to_datetime(v, utc=True).tz_localize(None).normalize()
+class FinBERTScorer:
+    """Lazy-loaded ProsusAI/finbert sentiment scorer returning P(pos) - P(neg)."""
+
+    def __init__(
+        self,
+        model_name: str = MODEL,
+        batch_size: int = BATCH,
+        max_length: int = MAXLEN,
+        device: str | None = None,
+    ):
+        self.model_name = model_name
+        self.batch_size = batch_size
+        self.max_length = max_length
+        self.device = device
+        self._tokenizer = None
+        self._model = None
+        self._pos_idx = None
+        self._neg_idx = None
+
+    def _load(self) -> None:
+        if self._model is not None:
+            return
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        dev = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = dev
+        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+        # ProsusAI/finbert ships .bin weights; transformers>=5 blocks torch.load on
+        # torch<2.6 (CVE-2025-32434), so load the safetensors revision instead.
+        self._model = (
+            AutoModelForSequenceClassification.from_pretrained(
+                self.model_name, use_safetensors=True
+            )
+            .to(dev)
+            .eval()
+        )
+        lbl = {v.lower(): k for k, v in self._model.config.id2label.items()}
+        self._pos_idx, self._neg_idx = lbl["positive"], lbl["negative"]
+
+    def __call__(self, texts: Sequence[str]) -> np.ndarray:
+        if len(texts) == 0:
+            return np.empty(0, dtype=np.float32)
+        import torch
+
+        self._load()
+        out = np.empty(len(texts), dtype=np.float32)
+        t0 = time.time()
+        for start in range(0, len(texts), self.batch_size):
+            chunk = list(texts[start : start + self.batch_size])
+            enc = self._tokenizer(
+                chunk,
+                return_tensors="pt",
+                truncation=True,
+                padding=True,
+                max_length=self.max_length,
+            ).to(self.device)
+            with torch.no_grad():
+                probs = torch.softmax(self._model(**enc).logits, dim=-1)
+            out[start : start + len(chunk)] = (
+                (probs[:, self._pos_idx] - probs[:, self._neg_idx]).cpu().numpy()
+            )
+            if start % (self.batch_size * 50) == 0:
+                done = start + len(chunk)
+                rate = done / max(time.time() - t0, 1e-6)
+                print(f"    scored {done}/{len(texts)}  ({rate:.0f}/s)", flush=True)
+        return out
 
 
-def load_rows():
-    """Return (uniq_df[source,id,text], rows_df[source,id,ticker,pub_date])."""
-    uniq, rows = {}, []
-    for source, (path, idk, fields, datek) in SOURCES.items():
-        p = ROOT / path
+def score_finbert(texts: Sequence[str]) -> np.ndarray:
+    """Convenience wrapper matching the original script entrypoint."""
+    return FinBERTScorer()(texts)
+
+
+def load_all_news_sources(
+    root: pathlib.Path = ROOT,
+    sources: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Load and concatenate all available raw JSONL news dumps."""
+    src_map = sources or DEFAULT_SOURCES
+    frames = []
+    for source_name, rel_path in src_map.items():
+        p = root / rel_path
         if not p.exists():
-            print(f"  skip {source}: {path} missing")
+            print(f"  skip {source_name}: {rel_path} missing")
             continue
-        n = 0
-        with p.open(encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                aid = d.get(idk)
-                if aid is None:
-                    continue
-                key = (source, str(aid))
-                if key not in uniq:
-                    text = " ".join(str(d.get(f, "") or "") for f in fields).strip()
-                    uniq[key] = text
-                rows.append((source, str(aid), d.get("query_ticker"),
-                             parse_date(source, d.get(datek))))
-                n += 1
-        print(f"  {source}: {n} rows, {sum(1 for k in uniq if k[0]==source)} unique")
-    uniq_df = pd.DataFrame(
-        [(s, i, t) for (s, i), t in uniq.items()], columns=["source", "id", "text"]
+        df = load_news_jsonl(p, default_source=source_name)
+        print(f"  {source_name}: {len(df)} raw rows")
+        if not df.empty:
+            frames.append(df)
+    if not frames:
+        return pd.DataFrame(
+            columns=["source", "article_id", "ticker", "published_raw", "title", "summary", "url"]
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
+def aggregate_sentiment_features(
+    scored_rows: pd.DataFrame,
+    trading_index: pd.DatetimeIndex | None = None,
+) -> pd.DataFrame:
+    """Aggregate scored `(date, ticker, sent)` rows into strictly trailing features.
+
+    Trailing 5d/20d rollups are computed on each ticker's trading-day grid so
+    gaps between news days decay properly instead of averaging 5 distant events
+    from months apart.
+    """
+    if scored_rows.empty:
+        empty = pd.DataFrame(columns=SENTIMENT_COLS, dtype=np.float32)
+        empty.index = pd.MultiIndex.from_arrays(
+            [pd.DatetimeIndex([], name="date"), pd.Index([], name="ticker")]
+        )
+        return empty
+
+    daily = (
+        scored_rows.groupby(["date", "ticker"], as_index=True)
+        .agg(news_sent_1d=("sent", "mean"), news_n_1d=("sent", "size"))
+        .sort_index()
     )
-    rows_df = pd.DataFrame(rows, columns=["source", "id", "ticker", "pub_date"])
-    return uniq_df, rows_df
+
+    if trading_index is not None and len(trading_index) > 0:
+        tidx = pd.DatetimeIndex(trading_index).tz_localize(None).normalize().sort_values().unique()
+    else:
+        tidx = pd.DatetimeIndex(daily.index.get_level_values("date").unique()).sort_values()
+
+    parts = []
+    for ticker, grp in daily.reset_index().groupby("ticker"):
+        g = grp.set_index("date").reindex(tidx)
+        g["news_n_1d"] = g["news_n_1d"].fillna(0.0)
+        # Keep only dates from this ticker's first observed article onward
+        first_valid = grp["date"].min()
+        g = g.loc[g.index >= first_valid].copy()
+        g["news_sent_5d"] = g["news_sent_1d"].rolling(5, min_periods=1).mean()
+        g["news_n_5d"] = g["news_n_1d"].rolling(5, min_periods=1).sum()
+        g["news_sent_20d"] = g["news_sent_1d"].rolling(20, min_periods=1).mean()
+        g["news_n_20d"] = g["news_n_1d"].rolling(20, min_periods=1).sum()
+        g["ticker"] = ticker
+        g.index.name = "date"
+        # Drop rows that have zero news in the trailing 20 trading days
+        g = g.loc[g["news_n_20d"] > 0]
+        parts.append(g.reset_index())
+
+    if not parts:
+        return aggregate_sentiment_features(pd.DataFrame(columns=["date", "ticker", "sent"]))
+
+    feats = pd.concat(parts, ignore_index=True).set_index(["date", "ticker"]).sort_index()
+    feats["cs_rank_news_sent_5d"] = (
+        feats.groupby(level="date")["news_sent_5d"].rank(pct=True)
+    )
+    return feats[SENTIMENT_COLS].astype(np.float32)
 
 
-def score_finbert(texts):
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    tok = AutoTokenizer.from_pretrained(MODEL)
-    # ProsusAI/finbert ships .bin weights; transformers>=5 blocks torch.load on
-    # torch<2.6 (CVE-2025-32434), so load the safetensors revision instead.
-    model = AutoModelForSequenceClassification.from_pretrained(
-        MODEL, use_safetensors=True).to(dev).eval()
-    # finbert label order: 0=positive, 1=negative, 2=neutral
-    lbl = {v.lower(): k for k, v in model.config.id2label.items()}
-    pos_i, neg_i = lbl["positive"], lbl["negative"]
+def build_news_feature_panel(
+    raw_news: pd.DataFrame,
+    trading_index: pd.DatetimeIndex,
+    *,
+    scorer: Callable[[Sequence[str]], np.ndarray] | None = None,
+    cache_path: pathlib.Path | None = None,
+    alignment: str = "next_trading_day",
+    market_tz: str = MARKET_TZ,
+) -> tuple[pd.DataFrame, dict]:
+    """End-to-end preprocessing, cached FinBERT scoring, and feature aggregation."""
+    clean, stats = preprocess_news(
+        raw_news, trading_index, alignment=alignment, market_tz=market_tz
+    )
+    if clean.empty:
+        return aggregate_sentiment_features(
+            pd.DataFrame(columns=["date", "ticker", "sent"]), trading_index
+        ), {"stats": stats.__dict__, "rows": 0, "tickers": 0}
 
-    out = np.empty(len(texts), dtype=np.float32)
-    t0 = time.time()
-    for s in range(0, len(texts), BATCH):
-        chunk = texts[s:s + BATCH]
-        enc = tok(chunk, return_tensors="pt", truncation=True, padding=True,
-                  max_length=MAXLEN).to(dev)
-        with torch.no_grad():
-            probs = torch.softmax(model(**enc).logits, dim=-1)
-        out[s:s + BATCH] = (probs[:, pos_i] - probs[:, neg_i]).cpu().numpy()
-        if s % (BATCH * 50) == 0:
-            done = s + len(chunk)
-            rate = done / max(time.time() - t0, 1e-6)
-            print(f"    scored {done}/{len(texts)}  ({rate:.0f}/s)", flush=True)
-    return out
+    uniq = clean[["source", "article_id", "text"]].drop_duplicates(
+        subset=["source", "article_id"], keep="first"
+    ).reset_index(drop=True)
+
+    cached = None
+    if cache_path is not None and cache_path.exists():
+        cached = pd.read_parquet(cache_path)
+
+    if cached is not None and not cached.empty:
+        merged_cache = uniq.merge(
+            cached[["source", "article_id", "sent"]],
+            on=["source", "article_id"],
+            how="left",
+        )
+        missing_mask = merged_cache["sent"].isna()
+    else:
+        merged_cache = uniq.copy()
+        merged_cache["sent"] = np.nan
+        missing_mask = pd.Series(True, index=merged_cache.index)
+
+    if missing_mask.any():
+        active_scorer = scorer or FinBERTScorer()
+        to_score = merged_cache.loc[missing_mask, "text"].tolist()
+        merged_cache.loc[missing_mask, "sent"] = active_scorer(to_score)
+        if cache_path is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            merged_cache[["source", "article_id", "sent"]].to_parquet(cache_path)
+
+    scored_rows = clean.merge(
+        merged_cache[["source", "article_id", "sent"]],
+        on=["source", "article_id"],
+        how="inner",
+    )
+    feats = aggregate_sentiment_features(scored_rows, trading_index=trading_index)
+    info = {
+        "stats": stats.__dict__,
+        "unique_articles_scored": int(len(merged_cache)),
+        "rows": int(len(feats)),
+        "tickers": int(feats.index.get_level_values("ticker").nunique()) if not feats.empty else 0,
+    }
+    return feats, info
 
 
 def main():
     print("loading news rows...")
-    uniq_df, rows_df = load_rows()
+    raw_news = load_all_news_sources(ROOT)
+
+    prices_path = ROOT / "data" / "raw" / "prices.parquet"
+    if prices_path.exists():
+        tidx = pd.read_parquet(prices_path).sort_index().index
+    else:
+        tidx = pd.read_parquet(ROOT / "data" / "raw" / "market_data.parquet").sort_index().index
 
     cache = ROOT / "data" / "processed" / "news_scores_raw.parquet"
-    if cache.exists():
-        print("using cached FinBERT scores")
-        scored = pd.read_parquet(cache)
-    else:
-        print(f"scoring {len(uniq_df)} unique articles with FinBERT...")
-        uniq_df["sent"] = score_finbert(uniq_df["text"].tolist())
-        scored = uniq_df[["source", "id", "sent"]]
-        scored.to_parquet(cache)
-        print(f"cached raw scores -> {cache}")
-
-    # attach scores to every (ticker, date) row
-    rows = rows_df.merge(scored, on=["source", "id"], how="inner").dropna(
-        subset=["ticker", "pub_date"])
-
-    # assign each article to the next trading day strictly after publication
-    prices = pd.read_parquet(ROOT / "data" / "raw" / "prices.parquet").sort_index()
-    tidx = prices.index
-    pos = tidx.searchsorted(rows["pub_date"].values + np.timedelta64(1, "D"), side="left")
-    pos = np.clip(pos, 0, len(tidx) - 1)
-    rows["date"] = tidx[pos]
-
-    daily = (rows.groupby(["date", "ticker"])
-             .agg(news_sent_1d=("sent", "mean"), news_n_1d=("sent", "size")))
-
-    # trailing-5d rollups per ticker on the trading panel
-    parts = []
-    for tkr, g in daily.reset_index().groupby("ticker"):
-        g = g.sort_values("date").set_index("date")
-        g["news_sent_5d"] = g["news_sent_1d"].rolling(5, min_periods=1).mean()
-        g["news_n_5d"] = g["news_n_1d"].rolling(5, min_periods=1).sum()
-        g["ticker"] = tkr
-        parts.append(g.reset_index())
-    feats = (pd.concat(parts, ignore_index=True)
-             .set_index(["date", "ticker"]).sort_index())
+    feats, info = build_news_feature_panel(raw_news, tidx, cache_path=cache)
 
     out = ROOT / "data" / "processed" / "news_features.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
     feats.to_parquet(out)
     print(f"\nnews feature panel -> {out}")
-    print(f"  shape {feats.shape} | tickers with news: {feats.index.get_level_values('ticker').nunique()}")
-    print(feats.describe().round(3).to_string())
+    print(f"  info: {info}")
+    if not feats.empty:
+        print(feats.describe().round(3).to_string())
 
 
 if __name__ == "__main__":
