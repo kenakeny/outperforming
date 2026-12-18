@@ -56,11 +56,18 @@ def patched(monkeypatch, stub_panel, stub_meta):
     monkeypatch.setattr(inference, "load_feature_panel", lambda: stub_panel)
     monkeypatch.setattr(inference, "load_metadata", lambda: stub_meta)
     monkeypatch.setattr(inference, "latest_date", lambda: stub_panel.index.get_level_values("date").max())
+    stub_uni = stub_meta.copy()
+    for col in api.universe.SEARCH_FIELDS:
+        if col in stub_uni.columns:
+            stub_uni[f"_{col}_lc"] = stub_uni[col].fillna("").astype(str).str.lower()
+    monkeypatch.setattr(api.universe, "load_universe", lambda: stub_uni)
+    api.universe.facets.cache_clear()
     predictor = inference.Predictor("stub", StubModel(), FEATS, "stub")
     monkeypatch.setattr(api, "get_predictor", lambda name: predictor)
     monkeypatch.setattr(inference, "available_models", lambda: {"stub": "stub.cbm"})
     monkeypatch.setattr(inference, "load_results", lambda: {"CatBoost +sr": {"macro_f1": 0.4351}})
-    return predictor
+    yield predictor
+    api.universe.facets.cache_clear()
 
 
 # --------------------------------------------------------------------------- #
