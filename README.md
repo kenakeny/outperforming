@@ -1,18 +1,16 @@
 # Overperforming
 
-An end-to-end research application for ranking exchange-traded funds by their expected **peer-relative return over the next five trading days**.
+Most retail finance ML projects try to predict tomorrow's closing price and quietly leak future data while doing it. **Overperforming** asks a narrower, more honest question: *which ETFs are likely to beat their own category peers over the next five trading days?*
 
-The project combines a reproducible market-data pipeline, leakage-aware walk-forward evaluation, six trained classification models, a FastAPI service, and a React screener. It predicts one of three classes—`outperform`, `neutral`, or `underperform`—relative to funds in the same category. It does **not** predict an absolute price target or guarantee positive returns.
+Instead of guessing market direction, it ranks every fund against its peers on each date (`outperform`, `neutral`, or `underperform`) — then backs that up with a staged ETL pipeline, purged walk-forward validation, four model families, a FastAPI backend, and a React screener. No price targets, no guaranteed alpha, and no silent fallback values when features are missing.
 
-## What is included
+## What's inside
 
-- A staged ETF data pipeline: extraction, cleaning, feature engineering, support/resistance features, labels, and dataset assembly.
-- Logistic regression, XGBoost, CatBoost, and LSTM research paths.
-- Purged walk-forward validation with explicit label-window overlap checks.
-- A FastAPI API for model discovery, ranked signals, search, facets, categories, ticker history, and CSV uploads.
-- A React/Vite interface with US-market and Saudi-market views.
-- A historical Saudi transfer-learning evaluation. This view is realized backtest history, not a live Saudi trading signal.
-- Unit and integration tests covering pipeline contracts, lookahead protection, serving, search/filter behavior, CSV ingestion, and Saudi endpoints.
+- **Staged ETF pipeline** — ingestion, cleaning, technical & support/resistance features, optional news sentiment, peer-relative labels, and dataset assembly.
+- **Four model families** — Logistic Regression (the sanity check), XGBoost, CatBoost, and an LSTM.
+- **Paranoid leakage checks** — purged walk-forward splits, explicit label-window overlap assertions, point-in-time feature truncation tests, and shuffled-label / planted-leak tests.
+- **FastAPI + React screener** — browse ranked US signals, filter by category/facets, inspect ticker history, or upload your own OHLCV CSV to score on the fly.
+- **Saudi transfer-learning view** — realized walk-forward history on Saudi ETFs (explicitly tagged as historical backtest data, not live signals).
 
 ## Architecture
 
@@ -23,7 +21,7 @@ Yahoo Finance + fund metadata
    staged ETL pipeline  --->  feature panel + peer-relative labels
             |                              |
             v                              v
-    walk-forward training  ----------> trained model artifacts
+     walk-forward training  ----------> trained model artifacts
                                              |
                                              v
                                       FastAPI service
@@ -32,7 +30,7 @@ Yahoo Finance + fund metadata
                                       React screener
 ```
 
-All serving paths use `inference.py`, which reads feature names from each trained artifact and rejects incompatible feature panels rather than silently filling missing inputs.
+Every serving path goes through `inference.py`. It reads the exact feature list from each saved model artifact and fails loudly on schema mismatches instead of silently imputing zeros.
 
 ## Quick start
 
@@ -41,7 +39,7 @@ All serving paths use `inference.py`, which reads feature names from each traine
 - Python 3.10+
 - Node.js 18+
 
-Create and activate a virtual environment, then install the Python dependencies:
+Set up the Python environment:
 
 ```bash
 python -m venv .venv
@@ -56,53 +54,49 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-Install and build the frontend:
+Build the frontend:
 
 ```bash
 npm --prefix web install
 npm --prefix web run build
 ```
 
-Build the local dataset before using the live US screener:
+Raw market data is kept out of Git, so build the local dataset first if you want the live US screener (the CSV upload endpoint works out of the box):
 
 ```bash
 python etl.py --status
 python etl.py --stages all
 ```
 
-Then start the application:
+Start the app:
 
 ```bash
 uvicorn serve.api:app --host 127.0.0.1 --port 8000
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Interactive API documentation is available at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) for the UI or [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) for the Swagger docs.
 
-Downloaded data is intentionally excluded from Git. A fresh clone therefore needs the ETL step before date-based US endpoints can return predictions. The CSV-upload endpoint can score a compatible OHLCV file without publishing the local research dataset.
+### Frontend dev mode
 
-### Frontend development
-
-Run the API on port 8000, then start Vite in a second terminal:
+Run FastAPI on port 8000, then start Vite in a second terminal (proxies API calls automatically):
 
 ```bash
 npm --prefix web run dev
 ```
 
-Vite serves the frontend at [http://localhost:5173](http://localhost:5173) and proxies API calls to FastAPI.
+## Data, training & tests
 
-## Data and training
-
-The main pipeline is controlled by `config.yaml`:
+Everything in the core pipeline is driven by `config.yaml`:
 
 ```bash
-python etl.py --status       # inspect stage freshness
-python etl.py --stages all   # rebuild the complete dataset
+python etl.py --status       # check which stages are stale
+python etl.py --stages all   # rebuild the full dataset
 python train_models.py       # train the 5-day model family
-pytest                       # run the fast test suite
-pytest -m slow               # include full-panel parity checks
+pytest                       # fast test suite
+pytest -m slow               # includes full-panel parity checks
 ```
 
-Optional news features use Polygon or Finnhub. Copy the example environment file and add only the key you need:
+Optional news ingestion supports Polygon and Finnhub. Copy `.env.example` to `.env` and add whichever key you use:
 
 ```bash
 cp .env.example .env
@@ -110,27 +104,36 @@ python -m scripts.data.fetch_etf_news --dry-run
 python -m scripts.data.fetch_etf_news_finnhub --dry-run
 ```
 
-Never commit `.env`; it is ignored by Git. See [docs/MULTIMODAL_ROADMAP.md](docs/MULTIMODAL_ROADMAP.md) for the planned news-sentiment (FinBERT) and RL portfolio-allocation (FinRL) research phases.
+`.env` is gitignored. See [docs/MULTIMODAL_ROADMAP.md](docs/MULTIMODAL_ROADMAP.md) for the FinBERT sentiment and FinRL allocation tracks.
 
-## Evaluation methodology
+## How it's evaluated
 
-The target is a forward five-trading-day return ranked within each date and ETF category. Because adjacent labels overlap, ordinary random splits would overstate performance. The repository uses:
+Five-day forward returns overlap across adjacent trading days, so random splits flatter every model. To keep the numbers honest, the evaluation harness enforces:
 
-- expanding-window, time-ordered folds;
-- a trading-day purge between training and evaluation windows;
-- assertions that no training label window reaches the test period;
-- feature truncation tests that recompute features using only information available at that timestamp;
-- shuffled-label and planted-leak checks;
-- an additional non-overlapping evaluation sampled every fifth trading day.
+- expanding-window, strictly chronological folds;
+- a trading-day purge gap between train and test windows;
+- runtime assertions that no training label reaches into the test period;
+- feature truncation tests recomputing features strictly from data available at `t`;
+- shuffled-label and planted-leak sanity checks;
+- a non-overlapping check sampled every 5th trading day.
 
-The project presentation reports these headline held-out results:
+### Held-out results
 
-| Predictor | Accuracy | ROC-AUC |
+Purged walk-forward results on the **5-day peer-relative tercile** task (5-trading-day purge, 2.66M test rows; full table in [models/results.md](models/results.md)):
+
+| Model | macro-F1 | Accuracy |
 | --- | ---: | ---: |
-| ETF performance predictor | 63% | 75% |
-| ETF volatility predictor | 77% | 86% |
+| LSTM +sr+news | 0.4168 | 41.87% |
+| XGBoost +sr | 0.4162 | 42.34% |
+| XGBoost +sr+news | 0.4161 | 42.35% |
+| CatBoost +sr+news | 0.4123 | 42.22% |
+| LogReg +sr+news | 0.3636 | 37.20% |
 
-The performance predictor classifies peer-relative direction. The volatility predictor classifies high- and low-volatility bands using the same underlying data pipeline. These presentation figures are historical research results, not expected live returns.
+Uniform random baseline: **0.3335 macro-F1** (33.3% accuracy). Logistic regression barely clears random; the tree models and LSTM sit ~8 points above it.
+
+On the separate **20-day** walk-forward US evaluation (20-day purge, 1,870 daily cross-sections), the XGBoost signal reaches a mean daily rank IC of **+0.066** at ADV >= $200M (Newey-West `t = 2.66`, `p = 0.008`; **+0.078**, `p = 0.004` at ADV >= $50M).
+
+All numbers above are historical research results, not expected live returns.
 
 ## API overview
 
@@ -145,7 +148,7 @@ The performance predictor classifies peer-relative direction. The volatility pre
 | `POST` | `/predict/csv` | Score uploaded OHLCV data |
 | `GET` | `/saudi/*` | Historical Saudi evaluation records and benchmarks |
 
-The Saudi endpoints include `is_realized_history: true` in their responses so clients can distinguish the evaluation record from live US scoring.
+Saudi endpoints return `is_realized_history: true` so nothing can accidentally mistake historical backtests for live signals.
 
 ## Repository layout
 
@@ -177,16 +180,13 @@ archive/scripts/         retained legacy scripts for historical reference
 share/                   self-contained dataset-building handoff
 ```
 
-## Known limitations
+## Trade-offs & limits
 
-- Fund membership and data-quality filters use each fund's available history, which introduces mild full-sample selection lookahead.
-- Category metadata is current metadata applied across history; free point-in-time classifications are not available.
-- Funds without a usable category cannot receive a peer-relative label.
-- The Saudi section is a saved walk-forward evaluation record and must not be presented as a current recommendation.
-- Model quality depends on public data availability, classification quality, and market regime stability.
+- Fund universe filters look across each fund's available history, which introduces mild survivorship/selection lookahead.
+- Category classifications are current metadata applied historically (free point-in-time ETF taxonomies don't really exist).
+- Uncategorized funds don't get a peer-relative label.
+- The Saudi tab is a saved walk-forward record, not a live feed.
 
-## License and disclaimer
+## License
 
-Released under the [MIT License](LICENSE).
-
-This repository is for research and educational use only. It is not investment advice. Historical model performance and backtests do not guarantee future results.
+[MIT](LICENSE). Research and educational use only — not investment advice.
