@@ -1,5 +1,7 @@
 # Overperforming
 
+[![CI/CD](https://github.com/kenakeny/outperforming/actions/workflows/ci.yml/badge.svg)](https://github.com/kenakeny/outperforming/actions/workflows/ci.yml)
+
 Most retail finance ML projects try to predict tomorrow's closing price and quietly leak future data while doing it. **Overperforming** asks a narrower, more honest question: *which ETFs are likely to beat their own category peers over the next five trading days?*
 
 Instead of guessing market direction, it ranks every fund against its peers on each date (`outperform`, `neutral`, or `underperform`) — then backs that up with a staged ETL pipeline, purged walk-forward validation, four model families, a FastAPI backend, and a React screener. No price targets, no guaranteed alpha, and no silent fallback values when features are missing.
