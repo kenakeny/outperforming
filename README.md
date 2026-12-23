@@ -191,4 +191,4 @@ share/                   self-contained dataset-building handoff
 
 ## License
 
-[MIT](LICENSE). Research and educational use only — not investment advice.
+[MITNC-1.0](LICENSE). Research and educational use only — not investment advice.
